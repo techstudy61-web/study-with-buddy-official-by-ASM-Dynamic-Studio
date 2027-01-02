@@ -27,6 +27,7 @@ import android.os.Process
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -177,6 +178,7 @@ class SwbNativeService : Service(), SensorEventListener {
     private var lastTriggeredPkg: String? = null
     private var lastKnownForegroundPkg: String? = null
     private var lastWidgetStepPush: Int = -1
+    private var autoArmedByWidget: Boolean = false
 
     private val monitorRunnable = object : Runnable {
         override fun run() {
@@ -244,6 +246,37 @@ class SwbNativeService : Service(), SensorEventListener {
                     isFloatingOverlayActive = true
                     overlayManager.showOrUpdateCustomWidget(payloadJson)
                     SwbWidgetStore.saveFromWidgetPayload(this, payloadJson)
+                    try {
+                        val obj = JSONObject(payloadJson)
+                        val strict = obj.optBoolean("strictMode", false)
+                        val running = obj.optBoolean("isRunning", true)
+                        val mode = obj.optString("mode", "focus")
+                        val incomingRoast = obj.optString("roastLevel", "").trim()
+                        if (incomingRoast.isNotBlank()) {
+                            roastLevel = incomingRoast
+                        }
+                        if (strict && running && mode != "break") {
+                            if (!isBlockerRunning) {
+                                autoArmedByWidget = true
+                                isBlockerRunning = true
+                                lastKnownForegroundPkg = null
+                                lastTriggeredPkg = null
+                                lastTriggerMs = 0L
+                                persistBlockerState(true)
+                                handler.removeCallbacks(monitorRunnable)
+                                handler.post(monitorRunnable)
+                                SwbWidgetStore.updateRuntimeStats(this, strictActive = true)
+                            }
+                        } else if (autoArmedByWidget && (!strict || !running)) {
+                            autoArmedByWidget = false
+                            isBlockerRunning = false
+                            persistBlockerState(false)
+                            handler.removeCallbacks(monitorRunnable)
+                            overlayManager.hideStrictRoastOverlay()
+                            SwbWidgetStore.updateRuntimeStats(this, strictActive = false)
+                        }
+                    } catch (_: Exception) {
+                    }
                 } else {
                     val time = intent.getStringExtra(EXTRA_TIME_TEXT) ?: "25:00"
                     val label = intent.getStringExtra(EXTRA_LABEL) ?: "Focus"
@@ -273,6 +306,7 @@ class SwbNativeService : Service(), SensorEventListener {
                 lastKnownForegroundPkg = null
                 lastTriggeredPkg = null
                 lastTriggerMs = 0L
+                autoArmedByWidget = false
                 isBlockerRunning = true
                 persistBlockerState(true)
                 handler.removeCallbacks(monitorRunnable)
@@ -282,6 +316,7 @@ class SwbNativeService : Service(), SensorEventListener {
             }
 
             ACTION_DISABLE_BLOCKER -> {
+                autoArmedByWidget = false
                 isBlockerRunning = false
                 lastKnownForegroundPkg = null
                 lastTriggeredPkg = null

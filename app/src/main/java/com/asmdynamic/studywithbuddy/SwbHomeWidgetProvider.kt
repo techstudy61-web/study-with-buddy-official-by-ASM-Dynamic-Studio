@@ -143,6 +143,8 @@ class SwbHomeWidgetProvider : AppWidgetProvider() {
                 for (id in compactIds) {
                     SwbCompactWidgetProvider.updateCompactWidget(context, manager, id)
                 }
+
+                SwbExtraWidgetsUpdater.updateAll(context, manager)
             } catch (_: Exception) {
             }
         }

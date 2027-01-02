@@ -47,10 +47,10 @@ class SwbOverlayManager(private val context: Context) {
     private var timerTitleView: TextView? = null
     private var timerBadgeView: TextView? = null
     private var flipClockRow: LinearLayout? = null
-    private var flipTileLeft: TextView? = null
+    private var flipTileLeft: FrameLayout? = null
     private var flipColonView: TextView? = null
-    private var flipTileRight: TextView? = null
-    private var flipTileHours: TextView? = null
+    private var flipTileRight: FrameLayout? = null
+    private var flipTileHours: FrameLayout? = null
     private var flipColonHours: TextView? = null
     private var timerTextView: TextView? = null
     private var timerSubView: TextView? = null
@@ -262,24 +262,93 @@ class SwbOverlayManager(private val context: Context) {
         }
     }
 
-    private fun createFlipDigitTile(initialText: String): TextView {
-        return TextView(context).apply {
+    private fun createFlipDigitTile(initialText: String): FrameLayout {
+        val container = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(50), dp(46))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#24324A"),
+                    Color.parseColor("#182236"),
+                    Color.parseColor("#0B111F"),
+                    Color.parseColor("#070C17")
+                )
+            ).apply {
+                cornerRadius = dp(11).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            elevation = dp(4).toFloat()
+            cameraDistance = 6000f * context.resources.displayMetrics.density
+        }
+
+        val digitTv = TextView(context).apply {
+            tag = "digit"
             text = initialText
-            textSize = 20f
+            textSize = 22f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#F8FAFC"))
             gravity = Gravity.CENTER
-            minWidth = dp(44)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#182235"), Color.parseColor("#0D1524"))
-            ).apply {
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Authentic mechanical flip-clock center hinge crease
+        val splitCrease = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(2),
+                Gravity.CENTER_VERTICAL
+            )
+            setBackgroundColor(Color.parseColor("#E602050B"))
+        }
+
+        val leftHinge = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(3), dp(8), Gravity.CENTER_VERTICAL or Gravity.START)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(2).toFloat()
+                setColor(Color.parseColor("#6694A3B8"))
             }
         }
+
+        val rightHinge = View(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(3), dp(8), Gravity.CENTER_VERTICAL or Gravity.END)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(2).toFloat()
+                setColor(Color.parseColor("#6694A3B8"))
+            }
+        }
+
+        container.addView(digitTv)
+        container.addView(splitCrease)
+        container.addView(leftHinge)
+        container.addView(rightHinge)
+        return container
+    }
+
+    private fun setFlipTileValue(tile: FrameLayout?, newValue: String) {
+        if (tile == null) return
+        val tv = tile.findViewWithTag<TextView>("digit") ?: return
+        val prev = tv.text?.toString() ?: ""
+        if (prev == newValue) return
+
+        // 3D mechanical flip-down animation when digit ticks
+        tile.animate().cancel()
+        tile.animate()
+            .rotationX(-75f)
+            .setDuration(110L)
+            .withEndAction {
+                tv.text = newValue
+                tile.rotationX = 75f
+                tile.animate()
+                    .rotationX(0f)
+                    .setDuration(140L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+            .start()
     }
 
     private fun createFlipColon(): TextView {
@@ -686,19 +755,19 @@ class SwbOverlayManager(private val context: Context) {
         if (parts.size == 3) {
             flipTileHours?.visibility = View.VISIBLE
             flipColonHours?.visibility = View.VISIBLE
-            flipTileHours?.text = parts[0]
-            flipTileLeft?.text = parts[1]
-            flipTileRight?.text = parts[2]
+            setFlipTileValue(flipTileHours, parts[0])
+            setFlipTileValue(flipTileLeft, parts[1])
+            setFlipTileValue(flipTileRight, parts[2])
         } else if (parts.size == 2) {
             flipTileHours?.visibility = View.GONE
             flipColonHours?.visibility = View.GONE
-            flipTileLeft?.text = parts[0]
-            flipTileRight?.text = parts[1]
+            setFlipTileValue(flipTileLeft, parts[0])
+            setFlipTileValue(flipTileRight, parts[1])
         } else {
             flipTileHours?.visibility = View.GONE
             flipColonHours?.visibility = View.GONE
-            flipTileLeft?.text = clockStr
-            flipTileRight?.text = "--"
+            setFlipTileValue(flipTileLeft, clockStr)
+            setFlipTileValue(flipTileRight, "--")
         }
     }
 
