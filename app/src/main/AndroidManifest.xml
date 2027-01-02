@@ -8,6 +8,7 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -68,6 +69,32 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Study With Buddy floating focus timer overlay, strict app blocker, and fitness step counter" />
         </service>
+
+        <!-- Home Screen Widget 1: Focus & Streak Dashboard (4x2) -->
+        <receiver
+            android:name=".SwbHomeWidgetProvider"
+            android:exported="true"
+            android:label="Study With Buddy · Focus &amp; Streak">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/swb_widget_main_info" />
+        </receiver>
+
+        <!-- Home Screen Widget 2: Compact Quick Bar (4x1) -->
+        <receiver
+            android:name=".SwbCompactWidgetProvider"
+            android:exported="true"
+            android:label="Study With Buddy · Quick Bar">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/swb_widget_compact_info" />
+        </receiver>
 
     </application>
 </manifest>
