@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.view.View
@@ -38,11 +39,14 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val APP_URL = "https://study-with-buddy-6cj.pages.dev/"
         private const val PREFS_ONBOARD = "swb_apk_onboard"
+        private const val CURRENT_CACHE_EPOCH = 3
     }
 
     private lateinit var webView: WebView
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var isShowingOfflineFallback: Boolean = false
+    private var hasPromptedSpecialThisSession: Boolean = false
+    private var pendingWidgetAction: String? = null
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -57,12 +61,14 @@ class MainActivity : AppCompatActivity() {
     ) {
         startNativeServiceSafe(SwbNativeService.ACTION_START_SERVICE)
         pushPermissionStatusToWeb()
-        promptSpecialPermissionsOnce()
+        promptMissingSpecialPermissionsIfNeeded(forcePrompt = false)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        pendingWidgetAction = intent?.getStringExtra(SwbHomeWidgetProvider.EXTRA_WIDGET_ACTION)
 
         window.decorView.setBackgroundColor(Color.parseColor("#05080E"))
 
@@ -79,8 +85,19 @@ class MainActivity : AppCompatActivity() {
 
         requestRuntimePermissionsIfNeeded()
         startNativeServiceSafe(SwbNativeService.ACTION_START_SERVICE)
+        SwbHomeWidgetProvider.updateAllWidgets(this)
 
         webView.loadUrl(APP_URL)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val action = intent.getStringExtra(SwbHomeWidgetProvider.EXTRA_WIDGET_ACTION)
+        if (!action.isNullOrBlank()) {
+            pendingWidgetAction = action
+            dispatchPendingWidgetAction()
+        }
     }
 
     override fun onResume() {
@@ -91,11 +108,11 @@ class MainActivity : AppCompatActivity() {
         startNativeServiceSafe(SwbNativeService.ACTION_START_SERVICE)
         pushStepsToWeb(SwbNativeService.currentTodaySteps)
         pushPermissionStatusToWeb()
+        SwbHomeWidgetProvider.updateAllWidgets(this)
     }
 
     override fun onPause() {
         if (::webView.isInitialized) {
-            // Pauses WebGL painting in background without killing JS timer/bridge callbacks
             webView.onPause()
         }
         super.onPause()
@@ -154,7 +171,7 @@ class MainActivity : AppCompatActivity() {
                 font-size: 14px;
                 font-weight: 800;
                 color: #041812;
-                background: linear-gradient(90deg, #d4af37, #34d399);
+                background: linear-gradient(90deg, #10b981, #22d3ee);
               }
             </style>
             </head>
@@ -174,6 +191,12 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
+        val prefs = getSharedPreferences(PREFS_ONBOARD, MODE_PRIVATE)
+        if (prefs.getInt("cache_epoch", 0) < CURRENT_CACHE_EPOCH) {
+            webView.clearCache(true)
+            prefs.edit().putInt("cache_epoch", CURRENT_CACHE_EPOCH).apply()
+        }
+
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -185,9 +208,10 @@ class MainActivity : AppCompatActivity() {
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        // Always fetch fresh Cloudflare Pages build instead of serving stale cached bundles
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
         settings.userAgentString =
-            settings.userAgentString.replace("; wv", "") + " SWB_NATIVE_APK/2.0"
+            settings.userAgentString.replace("; wv", "") + " SWB_NATIVE_APK/2.1"
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -245,6 +269,7 @@ class MainActivity : AppCompatActivity() {
                     injectNativeBridgeJs()
                     pushStepsToWeb(SwbNativeService.currentTodaySteps)
                     pushPermissionStatusToWeb()
+                    dispatchPendingWidgetAction()
                 }
             }
         }
@@ -290,6 +315,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun dispatchPendingWidgetAction() {
+        val action = pendingWidgetAction ?: return
+        if (!::webView.isInitialized || isShowingOfflineFallback) return
+        pendingWidgetAction = null
+        val safeAction = JSONObject.quote(action)
+        val js = """
+            window.dispatchEvent(new CustomEvent('swb-widget-launch-action', {
+                detail: { action: $safeAction, timestamp: Date.now() }
+            }));
+        """.trimIndent()
+        runOnUiThread {
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -318,9 +358,16 @@ class MainActivity : AppCompatActivity() {
     private fun pushPermissionStatusToWeb() {
         val overlayGranted = Settings.canDrawOverlays(this)
         val usageGranted = hasUsageStatsPermission()
+        val batteryGranted = hasBatteryOptimizationIgnored()
         val js = """
             window.dispatchEvent(new CustomEvent('swb-native-permissions-updated', {
-                detail: { overlay: $overlayGranted, usageStats: $usageGranted, timestamp: Date.now() }
+                detail: {
+                    overlay: $overlayGranted,
+                    usageStats: $usageGranted,
+                    batteryUnrestricted: $batteryGranted,
+                    allReady: ${overlayGranted && usageGranted},
+                    timestamp: Date.now()
+                }
             }));
         """.trimIndent()
         runOnUiThread {
@@ -382,19 +429,42 @@ class MainActivity : AppCompatActivity() {
                         return false;
                     }
                 }
+                function getStrictStatus() {
+                    return {
+                        overlay: native.hasOverlayPermission(),
+                        usageStats: native.hasUsagePermission(),
+                        usageAccess: native.hasUsagePermission(),
+                        batteryUnrestricted: native.hasBatteryPermission(),
+                        allReady: native.hasOverlayPermission() && native.hasUsagePermission()
+                    };
+                }
                 window.SWBNativeBridge = {
                     isNativeApk: true,
                     isNativeDesktop: false,
                     platform: 'android',
-                    version: '2.0.0',
+                    version: '2.1.0',
+                    checkStrictPermissions: function() { return getStrictStatus(); },
+                    requestPermission: function(kind) {
+                        var k = String(kind || '').toLowerCase();
+                        if (k === 'overlay') native.requestOverlayPermission();
+                        else if (k === 'usage' || k === 'usagestats') native.requestUsagePermission();
+                        else if (k === 'battery') native.requestBatteryPermission();
+                        else native.requestStrictPermissions();
+                    },
+                    syncHomeWidget: function(payload) {
+                        try {
+                            native.syncHomeWidget(JSON.stringify(payload || {}));
+                            return true;
+                        } catch (e) {
+                            return false;
+                        }
+                    },
                     floatingOverlay: {
                         isSupported: true,
                         hasPermission: function() { return native.hasOverlayPermission(); },
                         requestPermission: function() { native.requestOverlayPermission(); },
                         isPinned: function() { return native.isFloatingWidgetPinned(); },
-                        pin: function(payload) {
-                            return pinPayload(payload);
-                        },
+                        pin: function(payload) { return pinPayload(payload); },
                         unpin: function() {
                             native.hideFloatingTimer();
                             return true;
@@ -410,25 +480,20 @@ class MainActivity : AppCompatActivity() {
                                 d !== false
                             ));
                         },
-                        update: function(a, b, c, d) {
-                            return this.show(a, b, c, d);
-                        },
+                        update: function(a, b, c, d) { return this.show(a, b, c, d); },
                         hide: function() { native.hideFloatingTimer(); }
                     },
                     strictBlocker: {
                         isSupported: true,
                         isActive: function() { return native.isBlockerActive(); },
                         hasPermission: function() { return native.hasUsagePermission() && native.hasOverlayPermission(); },
-                        requestPermission: function() {
-                            if (!native.hasOverlayPermission()) native.requestOverlayPermission();
-                            else native.requestUsagePermission();
-                        },
+                        requestPermission: function() { native.requestStrictPermissions(); },
                         start: function(opts) {
                             var level = (opts && opts.roastLevel) ? String(opts.roastLevel) : 'strict';
                             var pkgs = (opts && Array.isArray(opts.blockedPackages)) ? JSON.stringify(opts.blockedPackages) : '[]';
-                            native.enableStrictBlocker(level, pkgs);
+                            return Boolean(native.enableStrictBlocker(level, pkgs));
                         },
-                        enable: function(opts) { this.start(opts); },
+                        enable: function(opts) { return this.start(opts); },
                         stop: function() { native.disableStrictBlocker(); },
                         disable: function() { native.disableStrictBlocker(); },
                         testRoast: function(level) { native.testStrictRoast(String(level || 'strict')); },
@@ -440,18 +505,15 @@ class MainActivity : AppCompatActivity() {
                         refresh: function() { return native.refreshStepSensor(); }
                     },
                     permissions: {
-                        status: function() {
-                            return {
-                                overlay: native.hasOverlayPermission(),
-                                usageStats: native.hasUsagePermission()
-                            };
-                        },
+                        status: function() { return getStrictStatus(); },
                         requestOverlay: function() { native.requestOverlayPermission(); },
                         requestUsageStats: function() { native.requestUsagePermission(); },
+                        requestBattery: function() { native.requestBatteryPermission(); },
+                        requestAllStrict: function() { native.requestStrictPermissions(); },
                         requestRuntime: function() { native.requestRuntimePermissions(); }
                     }
                 };
-                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '2.0.0' } }));
+                window.dispatchEvent(new CustomEvent('swb-native-bridge-ready', { detail: { version: '2.1.0' } }));
             })();
         """.trimIndent()
 
@@ -494,29 +556,49 @@ class MainActivity : AppCompatActivity() {
         if (needed.isNotEmpty()) {
             runtimePermLauncher.launch(needed.toTypedArray())
         } else {
-            promptSpecialPermissionsOnce()
+            promptMissingSpecialPermissionsIfNeeded(forcePrompt = false)
         }
     }
 
-    private fun promptSpecialPermissionsOnce() {
-        val prefs = getSharedPreferences(PREFS_ONBOARD, MODE_PRIVATE)
-        if (prefs.getBoolean("special_prompted", false)) return
-        prefs.edit().putBoolean("special_prompted", true).apply()
+    /**
+     * Checks ALL required permissions for Strict Mode & Floating Timer and guides user
+     * step-by-step instead of failing silently.
+     */
+    private fun promptMissingSpecialPermissionsIfNeeded(forcePrompt: Boolean) {
+        if (!forcePrompt && hasPromptedSpecialThisSession) return
 
-        if (!Settings.canDrawOverlays(this)) {
-            AlertDialog.Builder(this)
-                .setTitle("Enable Floating Widgets & Strict Shield")
-                .setMessage("Study With Buddy ko Pin-Over-Apps widgets aur YouTube Blocker ke liye 'Display over other apps' permission chahiye.")
-                .setPositiveButton("Allow Now") { _, _ -> openOverlaySettings() }
-                .setNegativeButton("Later", null)
-                .show()
-        } else if (!hasUsageStatsPermission()) {
-            AlertDialog.Builder(this)
-                .setTitle("Enable Strict App Blocker")
-                .setMessage("Strict Focus Mode mein YouTube/Instagram detect karne ke liye 'Usage Access' allow karein.")
-                .setPositiveButton("Allow Now") { _, _ -> openUsageStatsSettings() }
-                .setNegativeButton("Later", null)
-                .show()
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val hasUsage = hasUsageStatsPermission()
+        val hasBattery = hasBatteryOptimizationIgnored()
+
+        if (hasOverlay && hasUsage && (hasBattery || !forcePrompt)) return
+        if (!forcePrompt) hasPromptedSpecialThisSession = true
+
+        when {
+            !hasOverlay -> {
+                AlertDialog.Builder(this)
+                    .setTitle("Permission 1/2: Floating Timer & Shield")
+                    .setMessage("Floating Flip Timer aur YouTube Block Screen dikhane ke liye 'Display over other apps' permission ON karein.")
+                    .setPositiveButton("Allow Now") { _, _ -> openOverlaySettings() }
+                    .setNegativeButton("Later", null)
+                    .show()
+            }
+            !hasUsage -> {
+                AlertDialog.Builder(this)
+                    .setTitle("Permission 2/2: YouTube / App Blocker")
+                    .setMessage("Strict Focus Shield ko YouTube aur distracted apps pakadne ke liye 'Usage access' permission chahiye.")
+                    .setPositiveButton("Allow Now") { _, _ -> openUsageStatsSettings() }
+                    .setNegativeButton("Later", null)
+                    .show()
+            }
+            !hasBattery -> {
+                AlertDialog.Builder(this)
+                    .setTitle("Background Protection (Recommended)")
+                    .setMessage("Taaki Android background mein YouTube Blocker ko band na kare, 'Unrestricted / Ignore battery optimization' allow karein.")
+                    .setPositiveButton("Allow Now") { _, _ -> openBatteryOptimizationSettings() }
+                    .setNegativeButton("Skip", null)
+                    .show()
+            }
         }
     }
 
@@ -543,11 +625,20 @@ class MainActivity : AppCompatActivity() {
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
+    private fun hasBatteryOptimizationIgnored(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     private fun openOverlaySettings() {
         try {
             Toast.makeText(
                 this,
-                "Allow 'Display over other apps' for Study With Buddy to pin widgets over any app",
+                "Allow 'Display over other apps' for Study With Buddy",
                 Toast.LENGTH_LONG
             ).show()
             val intent = Intent(
@@ -566,13 +657,46 @@ class MainActivity : AppCompatActivity() {
 
     private fun openUsageStatsSettings() {
         try {
-            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-        } catch (_: Exception) {
             Toast.makeText(
                 this,
-                "Settings > Special app access > Usage access",
+                "Find 'Study With Buddy' and turn ON Usage access",
                 Toast.LENGTH_LONG
             ).show()
+            val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Settings > Special app access > Usage access",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openBatteryOptimizationSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Settings > Apps > Study With Buddy > Battery > Unrestricted",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -590,15 +714,22 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 isShowingOfflineFallback = false
                 if (::webView.isInitialized) {
+                    webView.clearCache(true)
                     webView.loadUrl(APP_URL)
                 }
             }
         }
 
         @JavascriptInterface
+        fun syncHomeWidget(payloadJson: String) {
+            SwbWidgetStore.saveFromWidgetPayload(this@MainActivity, payloadJson)
+        }
+
+        @JavascriptInterface
         fun pinFloatingWidget(payloadJson: String): Boolean {
+            SwbWidgetStore.saveFromWidgetPayload(this@MainActivity, payloadJson)
             if (!Settings.canDrawOverlays(this@MainActivity)) {
-                runOnUiThread { openOverlaySettings() }
+                runOnUiThread { promptMissingSpecialPermissionsIfNeeded(forcePrompt = true) }
                 return false
             }
             startNativeServiceSafe(SwbNativeService.ACTION_SHOW_TIMER) {
@@ -615,7 +746,7 @@ class MainActivity : AppCompatActivity() {
             isRunning: Boolean
         ): Boolean {
             if (!Settings.canDrawOverlays(this@MainActivity)) {
-                runOnUiThread { openOverlaySettings() }
+                runOnUiThread { promptMissingSpecialPermissionsIfNeeded(forcePrompt = true) }
                 return false
             }
             startNativeServiceSafe(SwbNativeService.ACTION_SHOW_TIMER) {
@@ -636,7 +767,15 @@ class MainActivity : AppCompatActivity() {
         fun isFloatingWidgetPinned(): Boolean = SwbNativeService.isFloatingOverlayActive
 
         @JavascriptInterface
-        fun enableStrictBlocker(roastLevel: String, blockedPackagesJson: String) {
+        fun enableStrictBlocker(roastLevel: String, blockedPackagesJson: String): Boolean {
+            if (!Settings.canDrawOverlays(this@MainActivity) || !hasUsageStatsPermission()) {
+                runOnUiThread {
+                    promptMissingSpecialPermissionsIfNeeded(forcePrompt = true)
+                    pushPermissionStatusToWeb()
+                }
+                return false
+            }
+
             val pkgList = ArrayList<String>()
             try {
                 val arr = JSONArray(blockedPackagesJson)
@@ -652,6 +791,7 @@ class MainActivity : AppCompatActivity() {
                     putStringArrayListExtra(SwbNativeService.EXTRA_BLOCKED_PACKAGES, pkgList)
                 }
             }
+            return true
         }
 
         @JavascriptInterface
@@ -689,6 +829,9 @@ class MainActivity : AppCompatActivity() {
         fun hasUsagePermission(): Boolean = hasUsageStatsPermission()
 
         @JavascriptInterface
+        fun hasBatteryPermission(): Boolean = hasBatteryOptimizationIgnored()
+
+        @JavascriptInterface
         fun requestOverlayPermission() {
             runOnUiThread { openOverlaySettings() }
         }
@@ -696,6 +839,16 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun requestUsagePermission() {
             runOnUiThread { openUsageStatsSettings() }
+        }
+
+        @JavascriptInterface
+        fun requestBatteryPermission() {
+            runOnUiThread { openBatteryOptimizationSettings() }
+        }
+
+        @JavascriptInterface
+        fun requestStrictPermissions() {
+            runOnUiThread { promptMissingSpecialPermissionsIfNeeded(forcePrompt = true) }
         }
 
         @JavascriptInterface

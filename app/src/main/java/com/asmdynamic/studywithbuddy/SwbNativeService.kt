@@ -1,6 +1,7 @@
 package com.asmdynamic.studywithbuddy
 
 import android.Manifest
+import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -22,6 +23,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -68,14 +70,97 @@ class SwbNativeService : Service(), SensorEventListener {
 
         val DEFAULT_BLOCKED_APPS = mapOf(
             "com.google.android.youtube" to "YouTube",
+            "app.revanced.android.youtube" to "YouTube",
+            "com.google.android.apps.youtube.kids" to "YouTube Kids",
+            "com.google.android.apps.youtube.music" to "YouTube Music",
             "com.instagram.android" to "Instagram",
+            "com.instagram.lite" to "Instagram",
             "com.facebook.katana" to "Facebook",
+            "com.facebook.lite" to "Facebook",
             "com.snapchat.android" to "Snapchat",
             "com.zhiliaoapp.musically" to "TikTok",
+            "com.ss.android.ugc.trill" to "TikTok",
             "com.twitter.android" to "X (Twitter)",
             "com.reddit.frontpage" to "Reddit",
-            "in.mohalla.sharechat" to "ShareChat"
+            "in.mohalla.sharechat" to "ShareChat",
+            "com.whatsapp" to "WhatsApp",
+            "com.whatsapp.w4b" to "WhatsApp",
+            "com.android.chrome" to "Chrome",
+            "org.telegram.messenger" to "Telegram",
+            "com.discord" to "Discord",
+            "com.netflix.mediaclient" to "Netflix",
+            "com.pubg.imobile" to "BGMI",
+            "com.dts.freefireth" to "Free Fire",
+            "com.dts.freefiremax" to "Free Fire MAX"
         )
+
+        private val DEFAULT_CORE_SET = setOf(
+            "com.google.android.youtube",
+            "app.revanced.android.youtube",
+            "com.instagram.android",
+            "com.instagram.lite",
+            "com.facebook.katana",
+            "com.facebook.lite",
+            "com.snapchat.android",
+            "com.zhiliaoapp.musically",
+            "com.twitter.android",
+            "com.reddit.frontpage",
+            "in.mohalla.sharechat"
+        )
+
+        fun normalizeBlockedPackages(rawList: List<String>?): MutableSet<String> {
+            if (rawList.isNullOrEmpty()) return DEFAULT_CORE_SET.toMutableSet()
+            val resolved = mutableSetOf<String>()
+            for (raw in rawList) {
+                val clean = raw.trim()
+                if (clean.isBlank()) continue
+                val lower = clean.lowercase(Locale.US)
+                if (clean.contains(".")) {
+                    resolved.add(clean)
+                    if (lower == "com.google.android.youtube") {
+                        resolved.add("app.revanced.android.youtube")
+                    }
+                    continue
+                }
+                when {
+                    lower.contains("youtube") || lower == "yt" || lower.contains("shorts") -> {
+                        resolved.add("com.google.android.youtube")
+                        resolved.add("app.revanced.android.youtube")
+                        resolved.add("com.google.android.apps.youtube.kids")
+                    }
+                    lower.contains("insta") || lower == "ig" || lower.contains("reels") -> {
+                        resolved.add("com.instagram.android")
+                        resolved.add("com.instagram.lite")
+                    }
+                    lower.contains("facebook") || lower == "fb" -> {
+                        resolved.add("com.facebook.katana")
+                        resolved.add("com.facebook.lite")
+                    }
+                    lower.contains("snap") -> resolved.add("com.snapchat.android")
+                    lower.contains("tiktok") -> {
+                        resolved.add("com.zhiliaoapp.musically")
+                        resolved.add("com.ss.android.ugc.trill")
+                    }
+                    lower.contains("twitter") || lower == "x" -> resolved.add("com.twitter.android")
+                    lower.contains("reddit") -> resolved.add("com.reddit.frontpage")
+                    lower.contains("sharechat") -> resolved.add("in.mohalla.sharechat")
+                    lower.contains("whatsapp") || lower == "wa" -> {
+                        resolved.add("com.whatsapp")
+                        resolved.add("com.whatsapp.w4b")
+                    }
+                    lower.contains("chrome") -> resolved.add("com.android.chrome")
+                    lower.contains("telegram") -> resolved.add("org.telegram.messenger")
+                    lower.contains("discord") -> resolved.add("com.discord")
+                    lower.contains("netflix") -> resolved.add("com.netflix.mediaclient")
+                    lower.contains("bgmi") || lower.contains("pubg") -> resolved.add("com.pubg.imobile")
+                    lower.contains("freefire") || lower.contains("free fire") -> {
+                        resolved.add("com.dts.freefireth")
+                        resolved.add("com.dts.freefiremax")
+                    }
+                }
+            }
+            return if (resolved.isEmpty()) DEFAULT_CORE_SET.toMutableSet() else resolved
+        }
     }
 
     private lateinit var overlayManager: SwbOverlayManager
@@ -86,16 +171,18 @@ class SwbNativeService : Service(), SensorEventListener {
     private var lastAccelStepMs = 0L
 
     private val handler = Handler(Looper.getMainLooper())
-    private var blockedPackages = DEFAULT_BLOCKED_APPS.keys.toMutableSet()
+    private var blockedPackages = DEFAULT_CORE_SET.toMutableSet()
     private var roastLevel = "strict"
     private var lastTriggerMs = 0L
+    private var lastTriggeredPkg: String? = null
     private var lastKnownForegroundPkg: String? = null
+    private var lastWidgetStepPush: Int = -1
 
     private val monitorRunnable = object : Runnable {
         override fun run() {
             if (isBlockerRunning) {
                 checkForegroundDistraction()
-                handler.postDelayed(this, 1300L)
+                handler.postDelayed(this, 750L)
             }
         }
     }
@@ -115,17 +202,35 @@ class SwbNativeService : Service(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
         loadStoredSteps()
+        restorePersistedBlockerState()
         registerStepCounter()
         createNotificationChannel()
         startForegroundSafe("Study With Buddy Active · Native Shield Ready")
+
+        if (isBlockerRunning) {
+            handler.removeCallbacks(monitorRunnable)
+            handler.post(monitorRunnable)
+            updateStatusNotification()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         registerStepCounter()
 
-        when (intent?.action) {
+        if (intent == null) {
+            restorePersistedBlockerState()
+            if (isBlockerRunning) {
+                handler.removeCallbacks(monitorRunnable)
+                handler.post(monitorRunnable)
+                updateStatusNotification()
+            }
+            return START_STICKY
+        }
+
+        when (intent.action) {
             ACTION_START_SERVICE -> {
                 onStepsUpdated?.invoke(currentTodaySteps)
+                SwbWidgetStore.updateRuntimeStats(this, steps = currentTodaySteps)
             }
 
             ACTION_SHOW_TIMER -> {
@@ -138,6 +243,7 @@ class SwbNativeService : Service(), SensorEventListener {
                 if (!payloadJson.isNullOrBlank()) {
                     isFloatingOverlayActive = true
                     overlayManager.showOrUpdateCustomWidget(payloadJson)
+                    SwbWidgetStore.saveFromWidgetPayload(this, payloadJson)
                 } else {
                     val time = intent.getStringExtra(EXTRA_TIME_TEXT) ?: "25:00"
                     val label = intent.getStringExtra(EXTRA_LABEL) ?: "Focus"
@@ -145,6 +251,11 @@ class SwbNativeService : Service(), SensorEventListener {
                     val running = intent.getBooleanExtra(EXTRA_RUNNING, true)
                     isFloatingOverlayActive = true
                     overlayManager.showOrUpdateFloatingTimer(time, label, accent, running)
+                    SwbWidgetStore.updateRuntimeStats(
+                        this,
+                        subject = label,
+                        statusText = if (running) "Focus Live · $time" else "Paused · $time"
+                    )
                 }
                 updateStatusNotification()
             }
@@ -156,26 +267,29 @@ class SwbNativeService : Service(), SensorEventListener {
             }
 
             ACTION_ENABLE_BLOCKER -> {
-                roastLevel = intent.getStringExtra(EXTRA_ROAST_LEVEL) ?: "strict"
+                roastLevel = intent.getStringExtra(EXTRA_ROAST_LEVEL)?.ifBlank { "strict" } ?: "strict"
                 val customList = intent.getStringArrayListExtra(EXTRA_BLOCKED_PACKAGES)
-                blockedPackages = if (!customList.isNullOrEmpty()) {
-                    customList.toMutableSet()
-                } else {
-                    DEFAULT_BLOCKED_APPS.keys.toMutableSet()
-                }
+                blockedPackages = normalizeBlockedPackages(customList)
                 lastKnownForegroundPkg = null
+                lastTriggeredPkg = null
+                lastTriggerMs = 0L
                 isBlockerRunning = true
+                persistBlockerState(true)
                 handler.removeCallbacks(monitorRunnable)
                 handler.post(monitorRunnable)
                 updateStatusNotification()
+                SwbWidgetStore.updateRuntimeStats(this, strictActive = true)
             }
 
             ACTION_DISABLE_BLOCKER -> {
                 isBlockerRunning = false
                 lastKnownForegroundPkg = null
+                lastTriggeredPkg = null
+                persistBlockerState(false)
                 handler.removeCallbacks(monitorRunnable)
                 overlayManager.hideStrictRoastOverlay()
                 updateStatusNotification()
+                SwbWidgetStore.updateRuntimeStats(this, strictActive = false)
             }
 
             ACTION_TEST_ROAST -> {
@@ -189,21 +303,83 @@ class SwbNativeService : Service(), SensorEventListener {
         return START_STICKY
     }
 
+    private fun persistBlockerState(active: Boolean) {
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            prefs.edit()
+                .putBoolean("blocker_active", active)
+                .putString("blocker_roast_level", roastLevel)
+                .putStringSet("blocker_packages", blockedPackages.toSet())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restorePersistedBlockerState() {
+        try {
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            val active = prefs.getBoolean("blocker_active", false)
+            if (active) {
+                roastLevel = prefs.getString("blocker_roast_level", "strict") ?: "strict"
+                val savedSet = prefs.getStringSet("blocker_packages", null)
+                if (!savedSet.isNullOrEmpty()) {
+                    blockedPackages = savedSet.toMutableSet()
+                }
+                isBlockerRunning = true
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun hasUsageAccessPermission(): Boolean {
+        return try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    packageName
+                )
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun checkForegroundDistraction() {
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) {
             return
         }
+        if (!hasUsageAccessPermission() || !Settings.canDrawOverlays(this)) {
+            return
+        }
 
         val foregroundPkg = detectForegroundPackage() ?: return
-        if (foregroundPkg == packageName || foregroundPkg == "com.android.systemui") return
-        if (isHomeLauncher(foregroundPkg)) return
+
+        // Reset cooldown immediately when user returns to Study With Buddy or Home
+        if (foregroundPkg == packageName || isHomeLauncher(foregroundPkg)) {
+            lastTriggeredPkg = null
+            lastTriggerMs = 0L
+            return
+        }
+        if (isIgnoredSystemPackage(foregroundPkg)) return
 
         if (blockedPackages.contains(foregroundPkg)) {
-            if (!Settings.canDrawOverlays(this)) return
             val now = System.currentTimeMillis()
-            if (now - lastTriggerMs < 4000L) return
+            if (overlayManager.isRoastOverlayVisible()) return
+            if (foregroundPkg == lastTriggeredPkg && (now - lastTriggerMs) < 1800L) return
+
+            lastTriggeredPkg = foregroundPkg
             lastTriggerMs = now
 
             val appName = DEFAULT_BLOCKED_APPS[foregroundPkg] ?: resolveAppLabel(foregroundPkg)
@@ -212,21 +388,30 @@ class SwbNativeService : Service(), SensorEventListener {
         }
     }
 
+    private fun isIgnoredSystemPackage(pkg: String): Boolean {
+        return pkg == "com.android.systemui" ||
+            pkg == "android" ||
+            pkg.contains("inputmethod") ||
+            pkg.contains("permissioncontroller")
+    }
+
     /**
-     * Tracks foreground app across polls so staying inside YouTube/Instagram > 15s
-     * never causes a UsageEvents blindspot.
+     * Dual-engine foreground detector:
+     * 1) UsageEvents (ACTIVITY_RESUMED) for instant <1s detection
+     * 2) UsageStats fallback for OEMs (OnePlus/OxygenOS/MIUI) where staying inside
+     *    an already-open app produces no fresh transition events.
      */
     private fun detectForegroundPackage(): String? {
         val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
         val end = System.currentTimeMillis()
-        val lookbackMs = if (lastKnownForegroundPkg == null) 60_000L else 15_000L
+        val lookbackMs = if (lastKnownForegroundPkg == null) 120_000L else 30_000L
         val start = end - lookbackMs
 
         return try {
             val events = usm.queryEvents(start, end)
             val event = UsageEvents.Event()
             var latestResumedPkg: String? = null
-            var lastEventWasPauseForKnown = false
+            var latestResumedTime = 0L
 
             val resumedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 UsageEvents.Event.ACTIVITY_RESUMED
@@ -235,34 +420,33 @@ class SwbNativeService : Service(), SensorEventListener {
                 UsageEvents.Event.MOVE_TO_FOREGROUND
             }
 
-            val pausedType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                UsageEvents.Event.ACTIVITY_PAUSED
-            } else {
-                @Suppress("DEPRECATION")
-                UsageEvents.Event.MOVE_TO_BACKGROUND
-            }
-
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
                 val pkg = event.packageName
-                if (pkg.isNullOrBlank()) continue
-                when (event.eventType) {
-                    resumedType -> {
-                        latestResumedPkg = pkg
-                        lastEventWasPauseForKnown = false
-                    }
-                    pausedType -> {
-                        if (pkg == latestResumedPkg || (latestResumedPkg == null && pkg == lastKnownForegroundPkg)) {
-                            lastEventWasPauseForKnown = true
-                        }
-                    }
+                if (pkg.isNullOrBlank() || isIgnoredSystemPackage(pkg)) continue
+                if (event.eventType == resumedType && event.timeStamp >= latestResumedTime) {
+                    latestResumedPkg = pkg
+                    latestResumedTime = event.timeStamp
                 }
             }
 
             if (latestResumedPkg != null) {
                 lastKnownForegroundPkg = latestResumedPkg
-            } else if (lastEventWasPauseForKnown) {
-                lastKnownForegroundPkg = null
+                return latestResumedPkg
+            }
+
+            // Fallback: query recent UsageStats if no transition event occurred in window
+            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - 90_000L, end)
+            val recent = stats
+                ?.filter {
+                    !it.packageName.isNullOrBlank() &&
+                        !isIgnoredSystemPackage(it.packageName) &&
+                        it.lastTimeUsed > (end - 12_000L)
+                }
+                ?.maxByOrNull { it.lastTimeUsed }
+
+            if (recent != null) {
+                lastKnownForegroundPkg = recent.packageName
             }
 
             lastKnownForegroundPkg
@@ -357,6 +541,13 @@ class SwbNativeService : Service(), SensorEventListener {
         }
     }
 
+    private fun pushStepsToWidgetThrottled(steps: Int) {
+        if (lastWidgetStepPush < 0 || kotlin.math.abs(steps - lastWidgetStepPush) >= 15) {
+            lastWidgetStepPush = steps
+            SwbWidgetStore.updateRuntimeStats(this, steps = steps)
+        }
+    }
+
     private fun incrementStepCount(delta: Int) {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val today = todayDateKey()
@@ -373,6 +564,7 @@ class SwbNativeService : Service(), SensorEventListener {
         currentTodaySteps += delta.coerceAtLeast(1)
         prefs.edit().putInt("today_steps", currentTodaySteps).apply()
         onStepsUpdated?.invoke(currentTodaySteps)
+        pushStepsToWidgetThrottled(currentTodaySteps)
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -432,6 +624,7 @@ class SwbNativeService : Service(), SensorEventListener {
                     }
                 }
                 onStepsUpdated?.invoke(currentTodaySteps)
+                pushStepsToWidgetThrottled(currentTodaySteps)
             }
         }
     }
@@ -494,7 +687,6 @@ class SwbNativeService : Service(), SensorEventListener {
                 startForeground(NOTIF_ID, notification)
             }
         } catch (_: Exception) {
-            // Avoid crash if system restricts background FGS start on OEM devices
         }
     }
 
@@ -511,6 +703,7 @@ class SwbNativeService : Service(), SensorEventListener {
         isFloatingOverlayActive = false
         isStepRegistered = false
         lastKnownForegroundPkg = null
+        lastTriggeredPkg = null
         handler.removeCallbacks(monitorRunnable)
         sensorManager.unregisterListener(this)
         overlayManager.cleanup()

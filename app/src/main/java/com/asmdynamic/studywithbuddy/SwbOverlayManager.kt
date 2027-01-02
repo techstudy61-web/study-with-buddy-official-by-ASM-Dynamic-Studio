@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -44,7 +46,13 @@ class SwbOverlayManager(private val context: Context) {
     private var timerParams: WindowManager.LayoutParams? = null
     private var timerTitleView: TextView? = null
     private var timerBadgeView: TextView? = null
-    private var timerClockView: TextView? = null
+    private var flipClockRow: LinearLayout? = null
+    private var flipTileLeft: TextView? = null
+    private var flipColonView: TextView? = null
+    private var flipTileRight: TextView? = null
+    private var flipTileHours: TextView? = null
+    private var flipColonHours: TextView? = null
+    private var timerTextView: TextView? = null
     private var timerSubView: TextView? = null
     private var timerDotView: View? = null
     private var progressFillView: View? = null
@@ -52,7 +60,6 @@ class SwbOverlayManager(private val context: Context) {
     private var controlsRowView: LinearLayout? = null
     private var pauseBtnView: TextView? = null
 
-    // Cached drawables to prevent per-second object allocations during timer ticks
     private var rootBgDrawable: GradientDrawable? = null
     private var dotBgDrawable: GradientDrawable? = null
     private var badgeBgDrawable: GradientDrawable? = null
@@ -62,6 +69,7 @@ class SwbOverlayManager(private val context: Context) {
     private var lastAppliedDotColor: Int = Int.MIN_VALUE
 
     private var snapAnimator: ValueAnimator? = null
+    private var pulseAnimator: ValueAnimator? = null
     private var controlsExpanded: Boolean = false
 
     // Live OS-level widget state (keeps ticking even when WebView is backgrounded)
@@ -81,6 +89,8 @@ class SwbOverlayManager(private val context: Context) {
     private var staticTimeOverride: String? = null
 
     private var roastRootView: LinearLayout? = null
+
+    fun isRoastOverlayVisible(): Boolean = roastRootView != null
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -152,11 +162,24 @@ class SwbOverlayManager(private val context: Context) {
             }
             if (vibrator?.hasVibrator() == true) {
                 vibrator.vibrate(
-                    VibrationEffect.createOneShot(95L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    VibrationEffect.createWaveform(longArrayOf(0L, 120L, 80L, 160L), -1)
                 )
             }
         } catch (_: Exception) {
-            // Silent fallback if OEM restricts vibration
+        }
+    }
+
+    private fun triggerAlertTone() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+            mainHandler.postDelayed({
+                try {
+                    tg.release()
+                } catch (_: Exception) {
+                }
+            }, 350L)
+        } catch (_: Exception) {
         }
     }
 
@@ -187,15 +210,22 @@ class SwbOverlayManager(private val context: Context) {
                 val fallbackAccent = when {
                     widgetMode == "break" -> "#F59E0B"
                     widgetMode == "gym_rest" -> "#A3E635"
-                    widgetStrictMode -> "#D4AF37"
+                    widgetStrictMode -> "#10B981"
                     widgetKind == "countdown" -> "#22D3EE"
                     widgetKind == "note" -> "#A78BFA"
                     else -> "#10B981"
                 }
-                widgetAccentHex = obj.optString("accentHex", obj.optString("accent", fallbackAccent))
+                val incomingAccent = obj.optString("accentHex", obj.optString("accent", fallbackAccent))
                     .ifBlank { fallbackAccent }
+                // Avoid harsh neon yellow outline when strict mode passes raw gold
+                widgetAccentHex = if (incomingAccent.equals("#D4AF37", ignoreCase = true) ||
+                    incomingAccent.equals("#EAB308", ignoreCase = true)
+                ) {
+                    "#10B981"
+                } else {
+                    incomingAccent
+                }
             } catch (_: Exception) {
-                // Keep previous safe defaults on malformed JSON
             }
 
             ensureFloatingWidgetView()
@@ -232,6 +262,38 @@ class SwbOverlayManager(private val context: Context) {
         }
     }
 
+    private fun createFlipDigitTile(initialText: String): TextView {
+        return TextView(context).apply {
+            text = initialText
+            textSize = 20f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+            gravity = Gravity.CENTER
+            minWidth = dp(44)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#182235"), Color.parseColor("#0D1524"))
+            ).apply {
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
+            }
+        }
+    }
+
+    private fun createFlipColon(): TextView {
+        return TextView(context).apply {
+            text = ":"
+            textSize = 18f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#6EE7B7"))
+            gravity = Gravity.CENTER
+            setPadding(dp(4), 0, dp(4), dp(2))
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun ensureFloatingWidgetView() {
         if (timerRootView != null) return
@@ -240,10 +302,14 @@ class SwbOverlayManager(private val context: Context) {
         lastAppliedAccent = accentColor
         lastAppliedDotColor = accentColor
 
-        val rootBg = GradientDrawable().apply {
-            cornerRadius = dp(18).toFloat()
-            setColor(Color.parseColor("#F006110E"))
-            setStroke(dp(2), accentColor)
+        val subtleRim = Color.argb(120, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+
+        val rootBg = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.parseColor("#F20B1322"), Color.parseColor("#F7050912"))
+        ).apply {
+            cornerRadius = dp(22).toFloat()
+            setStroke(dp(1), subtleRim)
         }
         val dotBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -251,35 +317,38 @@ class SwbOverlayManager(private val context: Context) {
         }
         val badgeBg = GradientDrawable().apply {
             cornerRadius = dp(99).toFloat()
-            setColor(Color.argb(46, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+            setColor(Color.argb(38, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
+            setStroke(dp(1), Color.argb(80, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor)))
         }
-        val fillBg = GradientDrawable().apply {
+        val fillBg = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(accentColor, Color.parseColor("#22D3EE"))
+        ).apply {
             cornerRadius = dp(99).toFloat()
-            setColor(accentColor)
         }
         val pauseBg = GradientDrawable().apply {
-            cornerRadius = dp(10).toFloat()
+            cornerRadius = dp(12).toFloat()
             setColor(accentColor)
         }
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setPadding(dp(13), dp(10), dp(13), dp(11))
             background = rootBg
-            elevation = dp(12).toFloat()
+            elevation = dp(18).toFloat()
             alpha = 0f
             scaleX = 0.88f
             scaleY = 0.88f
         }
 
-        // Top Header Row: Glowing dot + Title + Mode/XP Badge + Quick Close
+        // Sleek Header Row: Pulsing Dot + Subject + Glass Badge + Circular Close
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
                 marginEnd = dp(7)
             }
             background = dotBg
@@ -289,7 +358,8 @@ class SwbOverlayManager(private val context: Context) {
             text = widgetSubject
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#CBD5E1"))
+            letterSpacing = 0.04f
+            setTextColor(Color.parseColor("#E2E8F0"))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -301,8 +371,9 @@ class SwbOverlayManager(private val context: Context) {
             text = "LIVE"
             textSize = 8.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#FEF08A"))
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            letterSpacing = 0.06f
+            setTextColor(Color.parseColor("#A7F3D0"))
+            setPadding(dp(7), dp(2), dp(7), dp(2))
             background = badgeBg
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -314,9 +385,14 @@ class SwbOverlayManager(private val context: Context) {
 
         val closeTv = TextView(context).apply {
             text = "✕"
-            textSize = 12f
+            textSize = 10.5f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(5), dp(2), dp(2), dp(2))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1AFFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
             setOnClickListener { hideFloatingTimer(notifyClosed = true) }
         }
 
@@ -325,16 +401,40 @@ class SwbOverlayManager(private val context: Context) {
         headerRow.addView(badgeTv)
         headerRow.addView(closeTv)
 
-        // Main Display (Clock / Streak / Note)
-        val clockTv = TextView(context).apply {
-            text = "25:00"
-            textSize = 20f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
+        // Luxury Flip-Clock Digit Tiles Row (for Timer Mode)
+        val hoursTile = createFlipDigitTile("00").apply { visibility = View.GONE }
+        val hoursColon = createFlipColon().apply { visibility = View.GONE }
+        val leftTile = createFlipDigitTile("25")
+        val mainColon = createFlipColon()
+        val rightTile = createFlipDigitTile("00")
+
+        val flipRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(2)
+            }
+            addView(hoursTile)
+            addView(hoursColon)
+            addView(leftTile)
+            addView(mainColon)
+            addView(rightTile)
+        }
+
+        // Standard Display (for Note / Streak / Multi-day Countdown)
+        val textDisplay = TextView(context).apply {
+            text = ""
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(3), 0, dp(2))
+            setPadding(0, dp(6), 0, dp(2))
+            visibility = View.GONE
         }
 
         val subTv = TextView(context).apply {
@@ -346,14 +446,17 @@ class SwbOverlayManager(private val context: Context) {
             visibility = View.GONE
         }
 
-        // Sleek Progress Bar
+        // Sleek Gradient Progress Track
         val track = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(172), dp(4)).apply {
-                topMargin = dp(5)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(4)
+            ).apply {
+                topMargin = dp(8)
             }
             background = GradientDrawable().apply {
                 cornerRadius = dp(99).toFloat()
-                setColor(Color.parseColor("#24FFFFFF"))
+                setColor(Color.parseColor("#1FFFFFFF"))
             }
         }
 
@@ -363,7 +466,7 @@ class SwbOverlayManager(private val context: Context) {
         }
         track.addView(fill)
 
-        // Tap-to-Expand Controls Row
+        // Tap-to-Expand Action Pills
         val controlsRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -372,17 +475,17 @@ class SwbOverlayManager(private val context: Context) {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(7)
+                topMargin = dp(9)
             }
         }
 
         val pauseBtn = TextView(context).apply {
             text = "Pause"
-            textSize = 10f
+            textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#041E16"))
+            setTextColor(Color.parseColor("#031912"))
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             background = pauseBg
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
@@ -397,15 +500,16 @@ class SwbOverlayManager(private val context: Context) {
         }
 
         val openBtn = TextView(context).apply {
-            text = "Open App ↗"
-            textSize = 10f
+            text = "Focus Room ↗"
+            textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#E2E8F0"))
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#1E293B"))
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#1A2639"))
+                setStroke(dp(1), Color.parseColor("#2A3B55"))
             }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
@@ -417,21 +521,22 @@ class SwbOverlayManager(private val context: Context) {
         controlsRow.addView(openBtn)
 
         root.addView(headerRow)
-        root.addView(clockTv)
+        root.addView(flipRow)
+        root.addView(textDisplay)
         root.addView(subTv)
         root.addView(track)
         root.addView(controlsRow)
 
         val initialTopY = max(safeTopInsetPx() + dp(12), dp(128))
         val params = WindowManager.LayoutParams(
-            dp(198),
+            dp(208),
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(10)
+            x = dp(12)
             y = initialTopY
         }
 
@@ -453,7 +558,7 @@ class SwbOverlayManager(private val context: Context) {
                 MotionEvent.ACTION_MOVE -> {
                     val metrics = context.resources.displayMetrics
                     val minY = safeTopInsetPx()
-                    val viewH = if (root.height > 0) root.height else dp(96)
+                    val viewH = if (root.height > 0) root.height else dp(112)
                     val maxY = max(minY + dp(40), metrics.heightPixels - viewH - dp(56))
                     params.x = startX + (event.rawX - touchX).toInt()
                     params.y = (startY + (event.rawY - touchY).toInt()).coerceIn(minY, maxY)
@@ -488,7 +593,13 @@ class SwbOverlayManager(private val context: Context) {
             timerParams = params
             timerTitleView = titleTv
             timerBadgeView = badgeTv
-            timerClockView = clockTv
+            flipClockRow = flipRow
+            flipTileHours = hoursTile
+            flipColonHours = hoursColon
+            flipTileLeft = leftTile
+            flipColonView = mainColon
+            flipTileRight = rightTile
+            timerTextView = textDisplay
             timerSubView = subTv
             timerDotView = dot
             progressTrackView = track
@@ -506,10 +617,24 @@ class SwbOverlayManager(private val context: Context) {
                 .alpha(1f)
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(220L)
+                .setDuration(240L)
                 .setInterpolator(OvershootInterpolator(1.08f))
                 .start()
+
+            startDotPulse(dot)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun startDotPulse(dot: View) {
+        pulseAnimator?.cancel()
+        pulseAnimator = ValueAnimator.ofFloat(1f, 0.3f, 1f).apply {
+            duration = 1400L
+            repeatCount = ValueAnimator.INFINITE
+            addUpdateListener { anim ->
+                dot.alpha = if (widgetIsRunning) anim.animatedValue as Float else 0.7f
+            }
+            start()
         }
     }
 
@@ -530,8 +655,8 @@ class SwbOverlayManager(private val context: Context) {
 
     private fun snapToNearestEdge(view: View, params: WindowManager.LayoutParams) {
         val metrics = context.resources.displayMetrics
-        val margin = dp(10)
-        val viewWidth = if (view.width > 0) view.width else dp(198)
+        val margin = dp(12)
+        val viewWidth = if (view.width > 0) view.width else dp(208)
         val centerX = params.x + viewWidth / 2
         val targetX = if (centerX < metrics.widthPixels / 2) {
             margin
@@ -541,7 +666,7 @@ class SwbOverlayManager(private val context: Context) {
 
         snapAnimator?.cancel()
         snapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
-            duration = 210L
+            duration = 220L
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
                 params.x = anim.animatedValue as Int
@@ -556,6 +681,27 @@ class SwbOverlayManager(private val context: Context) {
         }
     }
 
+    private fun updateFlipTilesFromClock(clockStr: String) {
+        val parts = clockStr.split(":")
+        if (parts.size == 3) {
+            flipTileHours?.visibility = View.VISIBLE
+            flipColonHours?.visibility = View.VISIBLE
+            flipTileHours?.text = parts[0]
+            flipTileLeft?.text = parts[1]
+            flipTileRight?.text = parts[2]
+        } else if (parts.size == 2) {
+            flipTileHours?.visibility = View.GONE
+            flipColonHours?.visibility = View.GONE
+            flipTileLeft?.text = parts[0]
+            flipTileRight?.text = parts[1]
+        } else {
+            flipTileHours?.visibility = View.GONE
+            flipColonHours?.visibility = View.GONE
+            flipTileLeft?.text = clockStr
+            flipTileRight?.text = "--"
+        }
+    }
+
     private fun renderCurrentWidgetState() {
         if (timerRootView == null) return
         val accentColor = parseColorSafe(widgetAccentHex, Color.parseColor("#10B981"))
@@ -565,15 +711,21 @@ class SwbOverlayManager(private val context: Context) {
             else -> Color.parseColor("#F59E0B")
         }
 
-        // Mutate cached drawables only when colors actually change (zero GC churn)
         if (accentColor != lastAppliedAccent) {
             lastAppliedAccent = accentColor
-            rootBgDrawable?.setStroke(dp(2), accentColor)
+            val subtleRim = Color.argb(120, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            rootBgDrawable?.setStroke(dp(1), subtleRim)
             badgeBgDrawable?.setColor(
-                Color.argb(46, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+                Color.argb(38, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
             )
-            fillBgDrawable?.setColor(accentColor)
+            badgeBgDrawable?.setStroke(
+                dp(1),
+                Color.argb(80, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+            )
+            fillBgDrawable?.colors = intArrayOf(accentColor, Color.parseColor("#22D3EE"))
             pauseBtnBgDrawable?.setColor(accentColor)
+            flipColonView?.setTextColor(accentColor)
+            flipColonHours?.setTextColor(accentColor)
         }
 
         if (dotColor != lastAppliedDotColor) {
@@ -581,16 +733,16 @@ class SwbOverlayManager(private val context: Context) {
             dotBgDrawable?.setColor(dotColor)
         }
 
-        timerTitleView?.text = widgetSubject.ifBlank { "Study With Buddy" }
+        timerTitleView?.text = widgetSubject.ifBlank { "Deep Focus" }
 
         val badgeLabel = when {
             widgetKind == "note" -> "NOTE"
             widgetKind == "streak" -> "STREAK"
             widgetKind == "countdown" -> "EXAM"
-            widgetStrictMode && widgetMode == "focus" && widgetXpMultiplier >= 2 -> "2× XP"
+            widgetStrictMode && widgetMode == "focus" && widgetXpMultiplier >= 2 -> "SHIELD 2×"
             widgetMode == "break" -> "BREAK"
             widgetMode == "gym_rest" -> "REST"
-            widgetIsRunning -> "LIVE"
+            widgetIsRunning -> "FOCUS"
             else -> "PAUSED"
         }
         timerBadgeView?.text = badgeLabel
@@ -604,20 +756,21 @@ class SwbOverlayManager(private val context: Context) {
 
         when (widgetKind) {
             "note" -> {
-                timerClockView?.textSize = 13f
-                timerClockView?.typeface = Typeface.DEFAULT_BOLD
-                timerClockView?.setTextColor(Color.parseColor("#F8FAFC"))
-                timerClockView?.text = widgetNoteText.ifBlank { "Stay focused!" }
+                flipClockRow?.visibility = View.GONE
+                timerTextView?.visibility = View.VISIBLE
+                timerTextView?.textSize = 13f
+                timerTextView?.setTextColor(Color.parseColor("#F8FAFC"))
+                timerTextView?.text = widgetNoteText.ifBlank { "Stay focused!" }
                 timerSubView?.visibility = View.GONE
                 progressTrackView?.visibility = View.GONE
                 pauseBtnView?.visibility = View.GONE
             }
             "streak" -> {
-                timerClockView?.textSize = 18f
-                timerClockView?.typeface = Typeface.MONOSPACE
-                timerClockView?.setTypeface(timerClockView?.typeface, Typeface.BOLD)
-                timerClockView?.setTextColor(accentColor)
-                timerClockView?.text = "${widgetStreakDays}d Streak 🔥"
+                flipClockRow?.visibility = View.GONE
+                timerTextView?.visibility = View.VISIBLE
+                timerTextView?.textSize = 17f
+                timerTextView?.setTextColor(accentColor)
+                timerTextView?.text = "${widgetStreakDays}d Streak 🔥"
                 if (widgetSecondaryText.isNotBlank()) {
                     timerSubView?.text = widgetSecondaryText
                     timerSubView?.visibility = View.VISIBLE
@@ -628,11 +781,18 @@ class SwbOverlayManager(private val context: Context) {
                 pauseBtnView?.visibility = View.GONE
             }
             "countdown" -> {
-                timerClockView?.textSize = 17f
-                timerClockView?.typeface = Typeface.MONOSPACE
-                timerClockView?.setTypeface(timerClockView?.typeface, Typeface.BOLD)
-                timerClockView?.setTextColor(accentColor)
-                timerClockView?.text = formatClock(remSec)
+                val formatted = formatClock(remSec)
+                if (formatted.contains(":")) {
+                    flipClockRow?.visibility = View.VISIBLE
+                    timerTextView?.visibility = View.GONE
+                    updateFlipTilesFromClock(formatted)
+                } else {
+                    flipClockRow?.visibility = View.GONE
+                    timerTextView?.visibility = View.VISIBLE
+                    timerTextView?.textSize = 17f
+                    timerTextView?.setTextColor(accentColor)
+                    timerTextView?.text = formatted
+                }
                 if (widgetSecondaryText.isNotBlank()) {
                     timerSubView?.text = widgetSecondaryText
                     timerSubView?.visibility = View.VISIBLE
@@ -643,25 +803,23 @@ class SwbOverlayManager(private val context: Context) {
                 pauseBtnView?.visibility = View.GONE
             }
             else -> {
-                timerClockView?.textSize = 21f
-                timerClockView?.typeface = Typeface.MONOSPACE
-                timerClockView?.setTypeface(timerClockView?.typeface, Typeface.BOLD)
-                timerClockView?.setTextColor(Color.WHITE)
-                timerClockView?.text = staticTimeOverride ?: formatClock(remSec)
+                val clockText = staticTimeOverride ?: formatClock(remSec)
+                flipClockRow?.visibility = View.VISIBLE
+                timerTextView?.visibility = View.GONE
+                updateFlipTilesFromClock(clockText)
                 timerSubView?.visibility = View.GONE
                 progressTrackView?.visibility = View.VISIBLE
                 pauseBtnView?.visibility = View.VISIBLE
                 pauseBtnView?.text = when {
-                    widgetStrictMode && widgetIsRunning -> "Locked"
+                    widgetStrictMode && widgetIsRunning -> "Shield Locked"
                     widgetIsRunning -> "Pause"
                     else -> "Resume"
                 }
             }
         }
 
-        // Reuse existing progress bar LayoutParams cleanly
-        val trackW = dp(172)
-        val fillW = max(dp(8), (trackW * pct).toInt())
+        val trackW = dp(182)
+        val fillW = max(dp(10), (trackW * pct).toInt())
         progressFillView?.let { fill ->
             val lp = fill.layoutParams
             if (lp != null && lp.width != fillW) {
@@ -676,6 +834,8 @@ class SwbOverlayManager(private val context: Context) {
             mainHandler.removeCallbacks(tickRunnable)
             snapAnimator?.cancel()
             snapAnimator = null
+            pulseAnimator?.cancel()
+            pulseAnimator = null
             val wasVisible = timerRootView != null
             timerRootView?.let { view ->
                 try {
@@ -689,7 +849,13 @@ class SwbOverlayManager(private val context: Context) {
             timerParams = null
             timerTitleView = null
             timerBadgeView = null
-            timerClockView = null
+            flipClockRow = null
+            flipTileHours = null
+            flipColonHours = null
+            flipTileLeft = null
+            flipColonView = null
+            flipTileRight = null
+            timerTextView = null
             timerSubView = null
             timerDotView = null
             progressTrackView = null
@@ -716,74 +882,94 @@ class SwbOverlayManager(private val context: Context) {
             if (roastRootView != null) return@post
 
             triggerHapticAlert()
+            triggerAlertTone()
 
             val roastText = when (roastLevel.lowercase(Locale.US)) {
-                "chill" -> "Arre dost, $appName baad mein chalana! Abhi focus session chal raha hai — wapas aaja aur 2x XP pakka kar!"
-                "savage" -> "Oye champion! $appName khol ke topper nahi banega bhai! Strict Shield ON hai — turant padhai pe wapas bhaag warna XP aur streak dono gaye!"
-                else -> "Pakda gaya! Strict Mode mein $appName allowed nahi hai. Focus mat tod — wapas Study With Buddy mein chal!"
+                "chill" -> "Arre bhai, $appName baad mein dekh lena! Abhi focus session chal raha hai — wapas aaja aur 2× XP pakka kar."
+                "savage" -> "Oye champion! $appName khol ke topper nahi banega bhai! Savage Bhai Shield ON hai — turant padhai pe wapas bhaag warna XP aur streak dono khatam!"
+                else -> "Pakda gaya! Strict Focus Shield mein $appName allowed nahi hai. Focus mat tod — seedha Study With Buddy pe wapas chal!"
+            }
+
+            val badgeText = when (roastLevel.lowercase(Locale.US)) {
+                "savage" -> "SAVAGE BHAI SHIELD · 2× XP PROTECTED"
+                "chill" -> "CHILL FOCUS SHIELD · STAY LOCKED IN"
+                else -> "STRICT FOCUS SHIELD · 2× XP ACTIVE"
             }
 
             val overlay = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setBackgroundColor(Color.parseColor("#F2020617"))
-                setPadding(dp(24), dp(24), dp(24), dp(24))
+                setBackgroundColor(Color.parseColor("#F5030712"))
+                setPadding(dp(22), dp(24), dp(22), dp(24))
                 alpha = 0f
+                isClickable = true
+                isFocusable = true
             }
 
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(24), dp(26), dp(24), dp(24))
-                scaleX = 0.9f
-                scaleY = 0.9f
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(24).toFloat()
-                    setColor(Color.parseColor("#0B1324"))
-                    setStroke(dp(2), Color.parseColor("#FB7185"))
+                scaleX = 0.88f
+                scaleY = 0.88f
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.parseColor("#11192E"), Color.parseColor("#070D19"))
+                ).apply {
+                    cornerRadius = dp(26).toFloat()
+                    setStroke(dp(1), Color.parseColor("#AAFB7185"))
                 }
-                elevation = dp(18).toFloat()
+                elevation = dp(24).toFloat()
             }
 
             val badge = TextView(context).apply {
-                text = "STRICT FOCUS SHIELD · 2× XP ACTIVE"
-                textSize = 11f
+                text = badgeText
+                textSize = 10.5f
                 setTypeface(null, Typeface.BOLD)
+                letterSpacing = 0.08f
                 setTextColor(Color.parseColor("#FDA4AF"))
-                setPadding(dp(12), dp(5), dp(12), dp(5))
+                setPadding(dp(13), dp(6), dp(13), dp(6))
                 background = GradientDrawable().apply {
                     cornerRadius = dp(99).toFloat()
-                    setColor(Color.parseColor("#33FB7185"))
+                    setColor(Color.parseColor("#2EFB7185"))
+                    setStroke(dp(1), Color.parseColor("#66FB7185"))
                 }
             }
 
             val heading = TextView(context).apply {
                 text = "$appName Blocked!"
-                textSize = 23f
+                textSize = 24f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
-                setPadding(0, dp(16), 0, dp(10))
+                setPadding(0, dp(18), 0, dp(10))
             }
 
             val body = TextView(context).apply {
                 text = roastText
-                textSize = 15f
-                setTextColor(Color.parseColor("#E2E8F0"))
+                textSize = 14.5f
+                setLineSpacing(dp(4).toFloat(), 1f)
+                setTextColor(Color.parseColor("#CBD5E1"))
                 gravity = Gravity.CENTER
-                setPadding(0, 0, 0, dp(22))
+                setPadding(0, 0, 0, dp(24))
             }
 
             val backBtn = Button(context).apply {
                 text = "Wapas Padhai Pe Chalo"
-                textSize = 14f
+                textSize = 14.5f
                 isAllCaps = false
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#020617"))
-                setPadding(dp(24), dp(13), dp(24), dp(13))
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(14).toFloat()
-                    setColor(Color.parseColor("#22D3EE"))
+                setTextColor(Color.parseColor("#031912"))
+                setPadding(dp(26), dp(14), dp(26), dp(14))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(Color.parseColor("#10B981"), Color.parseColor("#22D3EE"))
+                ).apply {
+                    cornerRadius = dp(16).toFloat()
                 }
                 setOnClickListener {
                     hideStrictRoastOverlay()
@@ -813,7 +999,7 @@ class SwbOverlayManager(private val context: Context) {
                     .scaleX(1f)
                     .scaleY(1f)
                     .setDuration(240L)
-                    .setInterpolator(OvershootInterpolator(1.1f))
+                    .setInterpolator(OvershootInterpolator(1.08f))
                     .start()
             } catch (_: Exception) {
             }
